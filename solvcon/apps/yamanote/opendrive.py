@@ -1,7 +1,7 @@
 # Copyright (c) 2026, solvcon team <contact@solvcon.net>
 # BSD 3-Clause License, see COPYING
 
-"""Read a self-contained OpenDRIVE file into road and lane records."""
+"""Read a self-contained OpenDRIVE file into road and junction records."""
 
 from __future__ import annotations
 
@@ -119,6 +119,26 @@ class MarkSegment:
 
 
 @dataclass
+class SpeedLimit:
+    s_offset: float
+    max: float | str
+    unit: str | None = None
+
+
+@dataclass
+class AccessRule:
+    s_offset: float
+    rule: str
+    restrictions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LaneLink:
+    predecessors: list[int] = field(default_factory=list)
+    successors: list[int] = field(default_factory=list)
+
+
+@dataclass
 class Boundary:
     """Share a lane edge with markings measured from the section start."""
 
@@ -136,6 +156,9 @@ class Lane:
     outer: Boundary
     width: PiecewisePoly3
     border: PiecewisePoly3
+    link: LaneLink = field(default_factory=LaneLink)
+    speed: list[SpeedLimit] = field(default_factory=list)
+    access: list[AccessRule] = field(default_factory=list)
 
 
 @dataclass
@@ -152,6 +175,104 @@ class LaneSection:
 
 
 @dataclass
+class RoadLink:
+    element_type: str
+    element_id: str
+    contact_point: str | None = None
+    element_s: float | None = None
+    element_dir: str | None = None
+
+
+@dataclass
+class RoadType:
+    s: float
+    type: str
+    country: str | None = None
+    speed: SpeedLimit | None = None
+
+
+@dataclass
+class Connection:
+    id: str
+    incoming_road: str
+    connecting_road: str | None = None
+    contact_point: str | None = None
+    lane_links: list[tuple[int, int]] = field(default_factory=list)
+    type: str | None = None
+    linked_road: str | None = None
+
+
+@dataclass
+class Junction:
+    id: str
+    name: str = ''
+    type: str | None = None
+    connections: list[Connection] = field(default_factory=list)
+
+
+@dataclass
+class RoadObject:
+    id: str
+    s: float
+    t: float
+    z_offset: float = 0.0
+    hdg: float = 0.0
+    orientation: str = 'none'
+    type: str = ''
+    subtype: str | None = None
+    name: str = ''
+    length: float | None = None
+    width: float | None = None
+    height: float | None = None
+    radius: float | None = None
+
+
+@dataclass
+class Structure:
+    kind: str
+    id: str
+    s: float
+    length: float
+    type: str = ''
+    name: str = ''
+
+
+@dataclass
+class Signal:
+    id: str
+    s: float
+    t: float
+    z_offset: float = 0.0
+    h_offset: float = 0.0
+    type: str = '-1'
+    subtype: str = '-1'
+    country: str | None = None
+    dynamic: bool = False
+    orientation: str = '+'
+    validity: list[tuple[int, int]] = field(default_factory=list)
+    attrs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class SignalReference:
+    signal_id: str
+    s: float
+    t: float
+    orientation: str = '+'
+    validity: list[tuple[int, int]] = field(default_factory=list)
+
+
+@dataclass
+class Regulation:
+    id: str
+    kind: str
+    roles: dict[str, list[Lane | Boundary | Signal]] = field(
+        default_factory=dict)
+    anchor: Signal | None = None
+    attrs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class Road:
     id: str
     refline: RefLine
@@ -161,6 +282,14 @@ class Road:
     sections: list[LaneSection] = field(default_factory=list)
     rule: str = 'RHT'
     user_data: list[tuple[str, str]] = field(default_factory=list)
+    junction: str | None = None
+    predecessor: RoadLink | None = None
+    successor: RoadLink | None = None
+    road_type: list[RoadType] = field(default_factory=list)
+    objects: list[RoadObject] = field(default_factory=list)
+    structures: list[Structure] = field(default_factory=list)
+    signals: list[Signal] = field(default_factory=list)
+    signal_refs: list[SignalReference] = field(default_factory=list)
 
     @property
     def geometries(self):
@@ -171,6 +300,9 @@ class Road:
 class RoadMap:
     header: Header
     roads: dict[str, Road]
+    junctions: dict[str, Junction] = field(default_factory=dict)
+    # None lets the view derive rules from signals and lane validity.
+    regulations: dict[str, Regulation] | None = None
 
     @property
     def frame(self):
@@ -208,6 +340,14 @@ def _geometry(elem) -> PlanGeom:
     raise ValueError(f'unknown plan geometry <{shape.tag}>')
 
 
+def _road_link(elem):
+    if elem is None:
+        return None
+    return RoadLink(elem.attrib['elementType'], elem.attrib['elementId'],
+                    elem.get('contactPoint'), _number(elem, 'elementS'),
+                    elem.get('elementDir'))
+
+
 def _profile(elem, path, start):
     return PiecewisePoly3([_floats(part, start, 'a', 'b', 'c', 'd')
                            for part in elem.findall(path)])
@@ -216,6 +356,30 @@ def _profile(elem, path, start):
 def _user_data(elem):
     return [(item.get('code', ''), item.get('value', ''))
             for item in elem.findall('userData')]
+
+
+def _speed(elem):
+    maximum = elem.attrib['max']
+    if maximum not in ('no limit', 'undefined'):
+        maximum = float(maximum)
+    return SpeedLimit(_number(elem, 'sOffset', 0.0), maximum,
+                      elem.get('unit'))
+
+
+def _road_type(elem):
+    speed = elem.find('speed')
+    return RoadType(float(elem.attrib['s']), elem.attrib['type'],
+                    elem.get('country'),
+                    None if speed is None else _speed(speed))
+
+
+def _access(elem):
+    restrictions = [item.attrib['type'] for item in elem.findall(
+        'restriction')]
+    if 'restriction' in elem.attrib:
+        restrictions.insert(0, elem.attrib['restriction'])
+    return AccessRule(float(elem.attrib['sOffset']),
+                      elem.get('rule', 'allow'), restrictions)
 
 
 def _marks(elem):
@@ -228,11 +392,16 @@ def _marks(elem):
 
 
 def _lane(elem, lane_id, inner, outer):
+    link = LaneLink(
+        [int(e.attrib['id']) for e in elem.findall('link/predecessor')],
+        [int(e.attrib['id']) for e in elem.findall('link/successor')])
     return Lane(
         lane_id, elem.attrib['type'], elem.get('level') in ('true', '1'),
         elem.get('direction', 'standard'), inner, outer,
         _profile(elem, 'width', 'sOffset'),
-        _profile(elem, 'border', 'sOffset'))
+        _profile(elem, 'border', 'sOffset'),
+        link, [_speed(e) for e in elem.findall('speed')],
+        [_access(e) for e in elem.findall('access')])
 
 
 def _section(elem, road_id, index):
@@ -260,6 +429,44 @@ def _section(elem, road_id, index):
                        single_side in ('true', '1'))
 
 
+def _validity(elem):
+    return [(int(v.attrib['fromLane']), int(v.attrib['toLane']))
+            for v in elem.findall('validity')]
+
+
+def _signal(elem):
+    return Signal(
+        elem.attrib['id'], *_floats(elem, 's', 't'),
+        z_offset=_number(elem, 'zOffset', 0.0),
+        h_offset=_number(elem, 'hOffset', 0.0),
+        type=elem.get('type', '-1'), subtype=elem.get('subtype', '-1'),
+        country=elem.get('country'),
+        dynamic=elem.get('dynamic') in ('yes', 'true', '1'),
+        orientation=elem.get('orientation', '+'), validity=_validity(elem),
+        attrs=dict(elem.attrib))
+
+
+def _signal_ref(elem):
+    return SignalReference(elem.attrib['id'], *_floats(elem, 's', 't'),
+                           elem.get('orientation', '+'), _validity(elem))
+
+
+def _object(elem):
+    return RoadObject(
+        elem.attrib['id'], *_floats(elem, 's', 't'),
+        z_offset=_number(elem, 'zOffset', 0.0), hdg=_number(elem, 'hdg', 0.0),
+        orientation=elem.get('orientation', 'none'), type=elem.get('type', ''),
+        subtype=elem.get('subtype'), name=elem.get('name', ''),
+        length=_number(elem, 'length'), width=_number(elem, 'width'),
+        height=_number(elem, 'height'), radius=_number(elem, 'radius'))
+
+
+def _structure(elem):
+    return Structure(elem.tag, elem.attrib['id'],
+                     *_floats(elem, 's', 'length'), elem.get('type', ''),
+                     elem.get('name', ''))
+
+
 def _road(elem):
     road_id = elem.attrib['id']
     plan = [_geometry(g) for g in elem.findall('planView/geometry')]
@@ -268,14 +475,43 @@ def _road(elem):
     refline = RefLine(
         plan, _profile(elem, 'elevationProfile/elevation', 's'),
         _profile(elem, 'lateralProfile/superelevation', 's'))
+    junction = elem.get('junction', '-1')
     sections = elem.findall('lanes/laneSection')
     return Road(
         id=road_id, name=elem.get('name', ''),
         length=float(elem.attrib['length']),
+        junction=None if junction == '-1' else junction,
         rule=elem.get('rule', 'RHT'), refline=refline,
+        predecessor=_road_link(elem.find('link/predecessor')),
+        successor=_road_link(elem.find('link/successor')),
+        road_type=[_road_type(t) for t in elem.findall('type')],
         lane_offset=_profile(elem, 'lanes/laneOffset', 's'),
         sections=[_section(s, road_id, i) for i, s in enumerate(sections)],
-        user_data=_user_data(elem))
+        objects=[_object(o) for o in elem.findall('objects/object')],
+        structures=[_structure(o) for o in elem.findall('objects/*')
+                    if o.tag in ('bridge', 'tunnel')],
+        signals=[_signal(s) for s in elem.findall('signals/signal')],
+        signal_refs=[_signal_ref(s) for s in elem.findall(
+            'signals/signalReference')], user_data=_user_data(elem))
+
+
+def _junction(elem):
+    if elem.get('type') == 'crossing':
+        raise ValueError('crossing junctions are unsupported')
+    if (elem.get('type') == 'virtual' or
+            elem.find("connection[@type='virtual']") is not None):
+        raise ValueError('virtual junctions are unsupported')
+    connections = []
+    for conn in elem.findall('connection'):
+        lane_links = [(int(link.attrib['from']), int(link.attrib['to']))
+                      for link in conn.findall('laneLink')]
+        connections.append(Connection(
+            id=conn.attrib['id'], incoming_road=conn.attrib['incomingRoad'],
+            connecting_road=conn.get('connectingRoad'),
+            contact_point=conn.get('contactPoint'), lane_links=lane_links,
+            type=conn.get('type'), linked_road=conn.get('linkedRoad')))
+    return Junction(elem.attrib['id'], elem.get('name', ''),
+                    elem.get('type'), connections)
 
 
 def _header(elem):
@@ -313,7 +549,8 @@ def load(path) -> RoadMap:
     except (ValueError, KeyError) as exc:
         raise ValueError(f'OpenDRIVE header: {_error_detail(exc)}') from exc
     roads = _indexed(root, 'road', _road)
-    return RoadMap(header, roads)
+    junctions = _indexed(root, 'junction', _junction)
+    return RoadMap(header, roads, junctions)
 
 
 def _indexed(root, tag, read):
