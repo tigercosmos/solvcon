@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from solvcon.apps.yamanote import opendrive
+from solvcon.apps.yamanote import odr
 
 
 @pytest.fixture(scope='module')
@@ -34,14 +34,15 @@ def section_from_records(proto, src, road, end, lane_offset, members):
     sec = model.LaneSection(src.s0, road)
     road.sections.append(sec)
 
-    def boundary(record, offset):
+    def boundary(record, offset, lane_id):
         marks = [model.MarkSegment(**vars(m)) for m in record.marks]
         marks.sort(key=lambda m: m.s_offset)
-        edge = model.Boundary(record.id, sec, offset, marks)
+        key = model.boundary_id(road.id, sec.index, lane_id)
+        edge = model.Boundary(key, sec, offset, marks)
         members[id(record)] = edge
         return edge
 
-    sec.center = boundary(src.center, lane_offset.restrict(src.s0, end))
+    sec.center = boundary(src.center, lane_offset.restrict(src.s0, end), 0)
     polynomial = proto.geom.PiecewisePoly3
     for lane_id in sorted(src.lane_records, key=abs):
         lane = src.lane_records[lane_id]
@@ -54,7 +55,7 @@ def section_from_records(proto, src, road, end, lane_offset, members):
         else:
             width = polynomial(lane.width.segs).shifted(src.s0)
             offset = inner.t + width if lane_id > 0 else inner.t - width
-        outer = boundary(lane.outer, offset)
+        outer = boundary(lane.outer, offset, lane_id)
         record = model.Lane(
             sec, lane.odr_id, inner, outer, type=lane.type, level=lane.level,
             direction=lane.direction, link=model.LaneLink(**vars(lane.link)),
@@ -65,30 +66,41 @@ def section_from_records(proto, src, road, end, lane_offset, members):
         members[id(lane)] = record
 
 
-def rebuild(proto, source):
+def rebuild(proto, source, expected):
     """Build the prototype model from RoadMap records."""
     model = proto.model
-    result = model.Map(frame=model.Frame(**vars(source.frame)))
+    result = model.Map(frame=model.Frame(source.header.geo_reference,
+                                         source.header.offset))
+    # Use file-order names only to compare against the prototype's string IDs.
+    road_names = list(expected.roads)
+    junction_names = list(expected.junctions)
+    signal_names = [sig.id for r in expected.roads.values()
+                    for sig in r.signals]
     members = {}
     for src in source.roads.values():
         line = src.refline
         curves = []
         for segment in line.plan:
             args = vars(segment).copy()
-            if (isinstance(segment, opendrive.ParamPoly3)
+            if (isinstance(segment, odr.ParamPoly3)
                     and not segment.p_range):
                 args['p_range'] = 'arcLength'
             curves.append(getattr(proto.geom, type(segment).__name__)(**args))
         polynomial = proto.geom.PiecewisePoly3
         refline = proto.geom.RefLine(curves, polynomial(line.elevation.segs),
                                      polynomial(line.superelevation.segs))
-        road = model.Road(src.id, src.name, src.length, refline,
-                          rule=src.rule, junction=src.junction)
-        result.roads[src.id] = road
+        junction = (junction_names[src.junction]
+                    if src.junction is not None else None)
+        road = model.Road(road_names[src.id], src.name, src.length, refline,
+                          rule=src.rule, junction=junction)
+        result.roads[road.id] = road
         for name in ('predecessor', 'successor'):
             link = getattr(src, name)
             if link:
-                setattr(road, name, model.RoadLink(**vars(link)))
+                names = road_names if link.element_type == 'road' else (
+                    junction_names)
+                attrs = dict(vars(link), element_id=names[link.element_id])
+                setattr(road, name, model.RoadLink(**attrs))
         road.road_type = [model.RoadType(
             t.s, t.type, t.country, model.SpeedLimit(**vars(t.speed))
             if t.speed else None) for t in src.road_type]
@@ -97,16 +109,26 @@ def rebuild(proto, source):
         for section, end in zip(src.sections, ends):
             section_from_records(proto, section, road, end, offset, members)
         for signal in src.signals:
-            record = model.Signal(road=road, **vars(signal))
+            attrs = dict(vars(signal), id=signal_names[signal.id])
+            record = model.Signal(road=road, **attrs)
             road.signals.append(record)
             result.signals[record.id] = record
             members[id(signal)] = record
-        road.signal_refs = [model.SignalReference(road=road, **vars(ref))
-                            for ref in src.signal_refs]
+        for ref in src.signal_refs:
+            attrs = dict(vars(ref), signal_id=signal_names[ref.signal_id])
+            road.signal_refs.append(model.SignalReference(road=road, **attrs))
     for src in source.junctions.values():
-        connections = [model.Connection(**vars(c)) for c in src.connections]
-        result.junctions[src.id] = model.Junction(
-            src.id, src.name, src.type, connections)
+        name = junction_names[src.id]
+        connections = []
+        for conn in src.connections:
+            attrs = vars(conn).copy()
+            attrs['id'] = expected.junctions[name].connections[conn.id].id
+            for key in ('incoming_road', 'connecting_road', 'linked_road'):
+                if attrs[key] is not None:
+                    attrs[key] = road_names[attrs[key]]
+            connections.append(model.Connection(**attrs))
+        result.junctions[name] = model.Junction(
+            name, src.name, src.type, connections)
     result.reindex()
     if source.regulations is None:
         proto.parse._regulations(result)
@@ -138,17 +160,18 @@ def check_views(expected, actual, spacing=2.0):
 def test_prototype_fixtures(prototype, name):
     path = Path(prototype.__file__).parent / 'tests' / 'fixtures'
     data = (path / (name + '.xodr')).read_bytes()
-    source = opendrive.load(BytesIO(data))
+    source = odr.load(BytesIO(data))
     expected = prototype.loads(data)
-    actual = rebuild(prototype, source)
+    actual = rebuild(prototype, source, expected)
     check_views(expected, actual)
     assert prototype.osm.dumps(actual) == prototype.osm.dumps(expected)
 
 
 def test_junction_route(prototype):
-    path = Path(__file__).parent / 'data' / 'opendrive_junction.xodr'
-    actual = rebuild(prototype, opendrive.load(path))
-    check_views(prototype.load(path), actual)
+    path = Path(__file__).parent / 'data' / 'odr_junction.xodr'
+    expected = prototype.load(path)
+    actual = rebuild(prototype, odr.load(path), expected)
+    check_views(expected, actual)
     view = actual.lanelet2()
     incoming = view.lanelet(('02', 0, -2))
     connecting = view.lanelet(('01', 0, -1))
@@ -157,46 +180,47 @@ def test_junction_route(prototype):
 
 
 def test_poly3_view(prototype):
-    path = Path(__file__).parent / 'data' / 'opendrive_curve.xodr'
+    path = Path(__file__).parent / 'data' / 'odr_curve.xodr'
     root = ET.parse(path).getroot()
     elem = root.find('.//geometry')
     elem.remove(elem.find('line'))
     ET.SubElement(elem, 'poly3', a='1', b='0.2', c='0.01', d='0')
     data = ET.tostring(root)
-    check_views(prototype.loads(data),
-                rebuild(prototype, opendrive.load(BytesIO(data))))
+    expected = prototype.loads(data)
+    actual = rebuild(prototype, odr.load(BytesIO(data)), expected)
+    check_views(expected, actual)
 
 
 def test_explicit_regulation_roles(prototype):
     path = Path(prototype.__file__).parent / 'tests/fixtures/junction.xodr'
     expected = prototype.load(path)
-    source = opendrive.load(path)
-    src = source.roads['1'].sections[0].lane_records[-1]
-    other = source.roads['4'].sections[0].lane_records[-1]
-    signal = source.roads['1'].signals[0]
-    source.regulations = {'priority': opendrive.Regulation(
-        'priority', 'right_of_way',
+    source = odr.load(path)
+    src = source.roads[0].sections[0].lane_records[-1]
+    other = source.roads[3].sections[0].lane_records[-1]
+    signal = source.roads[0].signals[0]
+    source.regulations = {0: odr.Regulation(
+        0, 'right_of_way',
         {'refers': [src], 'yield': [other], 'ref_line': [src.outer]},
         signal, attrs={'fallback': 'yes'})}
     lane = expected.lanes['1', 0, -1]
-    expected.regulations = {'priority': prototype.model.Regulation(
-        'priority', 'right_of_way',
+    expected.regulations = {0: prototype.model.Regulation(
+        0, 'right_of_way',
         {'refers': [lane], 'yield': [expected.lanes['4', 0, -1]],
          'ref_line': [lane.outer]}, expected.signals['tl1'],
         attrs={'fallback': 'yes'})}
-    check_views(expected, rebuild(prototype, source))
+    check_views(expected, rebuild(prototype, source, expected))
 
 
 def test_signal_reference_edit(prototype):
     path = Path(prototype.__file__).parent / 'tests/fixtures/junction.xodr'
     data = path.read_bytes()
-    source = opendrive.load(BytesIO(data))
-    source.roads['3'].signal_refs.clear()
+    source = odr.load(BytesIO(data))
+    source.roads[2].signal_refs.clear()
     root = ET.fromstring(data)
     signals = root.find("road[@id='3']/signals")
     signals.remove(signals.find('signalReference'))
     expected = prototype.loads(ET.tostring(root))
-    actual = rebuild(prototype, source)
+    actual = rebuild(prototype, source, expected)
     check_views(expected, actual)
     view = actual.lanelet2()
     assert view.lanelet(('1', 0, -1)).regulations
@@ -209,8 +233,9 @@ def test_yamanote(prototype, name, spacing):
     path = Path(prototype.__file__).parent / 'examples' / (name + '.xodr')
     if name == 'yamanote_roads' and not path.is_file():
         pytest.skip('generate examples/yamanote_roads.xodr in the prototype')
-    actual = rebuild(prototype, opendrive.load(path))
-    check_views(prototype.load(path), actual, spacing)
+    expected = prototype.load(path)
+    actual = rebuild(prototype, odr.load(path), expected)
+    check_views(expected, actual, spacing)
 
 
 # vim: set ff=unix fenc=utf8 et sw=4 ts=4 sts=4:
