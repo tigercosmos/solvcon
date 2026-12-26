@@ -5,23 +5,8 @@ jobs:
   mac:
     strategy:
       fail-fast: false
-      matrix: {os: [macos-26, macos-15, macos-26-intel, macos-15-intel]}
+      matrix: {os: [macos-26, macos-15, macos-26-intel]}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 3
     steps:
       - run: sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize
-  linux:
-    strategy:
-      fail-fast: false
-      matrix: {os: [ubuntu-24.04, ubuntu-26.04]}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 8
-    steps:
-      - run: |
-          ls -l /etc/apt/sources.list.d/
-          grep -rl packages.microsoft.com /etc/apt/ || true
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          sudo apt-get -oAPT::Update::Error-Mode=any update
-      - run: |
-          sudo env PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install --no-deps https://github.com/matus-chochlik/ctcache/archive/0c7fee26e09ae8a393ed7d56164102da118ab23a.tar.gz
-          pip3 show -f ctcache
